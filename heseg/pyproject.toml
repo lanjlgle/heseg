@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "heseg"
+version = "0.1.0"
+description = "Standalone GPU-ready H&E nucleus segmentation (StarDist/ONNX, no Martian)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "onnxruntime>=1.16",
+    "shapely>=2.0",
+    "scikit-image>=0.22",
+    "scipy>=1.10",
+    "tifffile",
+    "pillow",
+    "zarr",
+    "imagecodecs",
+]
+
+[project.optional-dependencies]
+gpu = ["onnxruntime-gpu>=1.18"]
+dml = ["onnxruntime-directml>=1.18"]
+
+[project.scripts]
+heseg = "heseg.cli:main"
+
+[tool.setuptools]
+packages = ["heseg"]

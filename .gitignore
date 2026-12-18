@@ -1,0 +1,28 @@
+# Local development workspace / upstream sources (not part of this repo)
+/spaceranger/
+/spaceranger-4.1.0.tar.gz
+/.tools/
+/_verify/
+/_pkg_extract/
+/HE_analysis/
+/20261217*.md
+/*.xlsx
+/browser-SKILL.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+heseg/model/
+
+# Runtime outputs and temporary files
+heseg_out/
+*_segment/
+heseg_run/
+*.tif
+*.tiff
+*.geojson
+progress.txt
+.mask.dat
+*.tmp
