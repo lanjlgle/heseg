@@ -72,8 +72,13 @@ parent/
 
 - Terminal (stdout is a TTY): one line refreshed in place with `\r`, throttled
   to once per second; a newline is printed when the image finishes.
-- Redirected stdout (`nohup ... > run.nohup`, cron): **no per-batch lines** are
-  printed; the live progress is written to `<out_dir>/progress.txt`
+- Redirected stdout (`nohup ... > run.nohup`, cron): stdout is line-buffered, so
+  each image that is actually segmented logs `[i/N] segment <file>` when it
+  starts and `[i/N] done <file>: <nuclei> nuclei in <s>` when it finishes, in
+  real time. Images skipped because `run_metrics.json` already exists log
+  `[i/N] skip <file> (already segmented)` in real time too, but skipped rows
+  are omitted from the final summary. Per-tile progress is still written to
+  `<out_dir>/progress.txt`
   (overwritten each time, final line ends with `done`):
 
 ```bash

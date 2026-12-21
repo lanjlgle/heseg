@@ -56,7 +56,8 @@
 - **候选**：`peaks`（局部极大值，默认，快 ~3×、少 ~1.5% 核）或 `dense`（每像素，Space Ranger 同款）。
 - **NMS**：`intersection / min(area) > 0.4`；先按中心距离 `--dup-dist` 去重，再只与已保留多边形求交（空间哈希）。
 - **流式输出**：计数在 NMS 后得到；栅格化与 GeoJSON 均默认关闭，`--rasterize` 时用 memmap 画掩膜并写 `nucleus_instance_mask.tif`，`--geojson` 时逐条流式写多边形（关闭时删除输出目录里残留的旧文件（含 panels）；掩膜缺失时不生成/清理 panels。`run_metrics.json` 在全部成功后用临时文件 + `os.replace` 原子写入，是唯一完成标记；启动时先删旧 metrics 和旧 `.tmp`，计时拆为 `rasterize` / `geojson_write`，config 记录 `rasterize`/`write_geojson`。
-- **跳过**：`<输出>/<stem>/run_metrics.json` 存在即跳过（`--force` 强制）；与监控完成判定共用，不要求掩膜。
+- **跳过**：`<输出>/<stem>/run_metrics.json` 存在即跳过（`--force` 强制）；与监控完成判定共用，不要求掩膜。跳过的图仍实时打印 `[i/N] skip ... (already segmented)`；结尾汇总不列 `[skipped]` 行。
+- **实时日志**：`segment_folder.py` 启动时把 stdout 设为行缓冲（`reconfigure(line_buffering=True)`）；重定向到 nohup/日志时，每个实际处理的样本开始时实时输出 `[i/N] segment <file>`，完成时输出 `[i/N] done <file>: <nuclei> nuclei in <s>`。tile 级进度仍只写 `progress.txt`。
 - **效果图**：`seed = crc32(文件名)`；优先非重叠、区域核数≥30，不够则逐级放宽到允许重叠/≥1 核。
 - **环境自包含**：kit 内置 CPython + venv，CUDA 11.8 用户态库放在 `env/`，`run.sh` 设 `LD_LIBRARY_PATH`。
 - **进度监控**：`heseg_monitor.py` 只统计 `--since`（默认 `2026-12-14`）及之后的日期目录、忽略非日期目录与无图项目；`X.ome.tif` 在 `X.tif` 存在时忽略；完成判定同“跳过”；输出 xlsx（列 `date, project, progress, status, updated_at`，`progress` = `已运行/Total`，TOTAL 行在最前，status 按状态着色：complete 绿 / in_progress 黄 / not_started 红）；目标被 Excel 占用时改写 `HE_SEGMETNT_SUMMARY.latest.xlsx` 回退并每轮重试。
@@ -172,6 +173,7 @@ CPU 线程扫描（1024² 瓦片）：4/8/16/32/64/192 → 297/278/211/182/179/1
 - **2026-12-17（晚2）**：`pipeline.py` 进度输出分流：TTY 时 `\r` 单行刷新（1 s 节流，结束换行）；非 TTY（nohup/重定向）时不再逐批打印，实时进度写入 `<输出>/progress.txt`（覆盖，末行带 `done`），`--quiet` 也写该文件。已部署 kit。
 - **2026-12-17（晚3）**：默认不再写 GeoJSON（`SegmentConfig.write_geojson=False`，`--geojson` 开启；`heseg segment` 与 `segment_folder.py` 均加该开关）。关闭时删除输出目录残留的旧 `nucleus_segmentations.geojson`；`run_metrics.json` 的 timing 拆为 `rasterize` / `geojson_write`，config 增加 `write_geojson`。已部署 kit。
 - **2026-12-17（晚4）**：默认同时跳过栅格化（`SegmentConfig.rasterize=False`，`--rasterize` 开启），不再创建 memmap/不写 `nucleus_instance_mask.tif`，无掩膜时不生成 panels；`run_metrics.json` 改为启动先删旧文件、结束时临时文件原子替换，作为唯一完成标记；`segment_folder.py` 跳过判定与 `heseg_monitor.py` 的 `heseg_done()` 均改为只看 `run_metrics.json`。本地验证：默认输出仅 `progress.txt` + `run_metrics.json`（旧掩膜/GeoJSON 被清理）、`--rasterize` 正常出掩膜+panels、`--geojson` 可单独开启、批处理二次运行 skipped、`_verify/test_monitor2.py` 全通过。已部署 kit 并重启监控常驻进程加载新逻辑（在跑的旧 `segment_folder.py` 进程需自然结束/重启后生效）。
+- **2026-12-21**：`segment_folder.py` 的 nohup 日志改进：stdout 行缓冲，nohup/重定向时实时输出每个实际处理样本的 `segment` / `done` 记录；跳过（已有 `run_metrics.json`）的样本仍实时打印 `[i/N] skip ... (already segmented)`（后续恢复，结尾汇总不含 skipped 行）。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `segment_folder.py.bak_20261221_realtime` / `.bak_20261221_skiprestore`）。
 
 ## 10. 下一步（可选）
 

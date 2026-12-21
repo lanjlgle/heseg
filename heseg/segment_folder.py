@@ -138,6 +138,11 @@ def process_folder(inp: Path, a) -> list:
                 metrics = run_segment(cfg)
                 status = "done"
                 (od / "error.txt").unlink(missing_ok=True)
+                if not a.quiet:
+                    print(
+                        f"[{idx}/{len(images)}] done {img.name}: "
+                        f"{metrics.get('nuclei')} nuclei in {time.time() - t0:.1f}s"
+                    )
             except Exception as exc:
                 status = "failed"
                 metrics = {}
@@ -187,11 +192,16 @@ def process_folder(inp: Path, a) -> list:
     write_csvs(out_dir, rows)
     print(f"\nwrote {out_dir / 'counts.csv'}")
     for r in rows:
-        print(f"  {r['image']}: {r['nuclei_total']} nuclei [{r['status']}]")
+        if r["status"] != "skipped":
+            print(f"  {r['image']}: {r['nuclei_total']} nuclei [{r['status']}]")
     return rows
 
 
 def main(argv=None):
+    # Flush every line so redirected output (nohup/log file) shows per-image
+    # records in real time instead of only at process exit.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     a = parse_args(argv)
     ok = True
     for raw in a.input:
