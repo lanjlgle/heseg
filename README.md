@@ -17,8 +17,10 @@ cd heseg_kit
 ./segment_folder.sh /path/to/HE_images --provider cuda --rasterize --geojson
 ```
 
-By default each image writes `run_metrics.json` (the atomic completion marker);
-`--rasterize` adds `nucleus_instance_mask.tif` + panels and `--geojson` adds
+By default each image writes `run_metrics.json` (the atomic completion marker)
+plus `panels.jpg` / `panels_regions.json` (5 random region overviews rendered
+from kept polygons, `--regions 0` disables); `--rasterize` adds
+`nucleus_instance_mask.tif` and `--geojson` adds
 `nucleus_segmentations.geojson`.
 
 ## Notes on intentionally excluded files

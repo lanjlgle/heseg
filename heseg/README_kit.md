@@ -46,7 +46,7 @@ setup the kit is offline-capable.
 
 # options
 --tile 1024 --overlap 128 --batch 0 --candidates peaks --dup-dist 2
---nms-procs 0 --rasterize --geojson --regions 30 --region-size 500 --force --limit N --quiet
+--nms-procs 0 --regions 5 --region-size 500 --rasterize --geojson --force --limit N --quiet
 ```
 
 Output layout:
@@ -57,10 +57,10 @@ parent/
 └── HE_images_segment/
     ├── <image stem>/
     │   ├── run_metrics.json     completion marker (always written last, atomically)
+    │   ├── panels.jpg           5 random region overviews (default; --regions 0 = off)
+    │   ├── panels_regions.json  picked regions [x, y, nuclei]
     │   ├── nucleus_instance_mask.tif       (only with --rasterize)
-    │   ├── nucleus_segmentations.geojson   (only with --geojson)
-    │   ├── panels.jpg                      (only when a mask exists)
-    │   └── panels_regions.json             (only when a mask exists)
+    │   └── nucleus_segmentations.geojson   (only with --geojson)
     ├── counts.csv              image,status,nuclei_total,width,height,runtime_s,regions,region_counts
     └── regions.csv             image,region_id,x,y,size,nuclei
 ```
@@ -143,9 +143,17 @@ Per-tile inference: ~45–58 ms (GPU) vs ~187 ms (CPU).
 
 - Only nuclei are segmented; no bin→cell assignment.
 - Mask rasterisation is **off by default**; add `--rasterize` to write
-  `nucleus_instance_mask.tif` (and random-region `panels.jpg` overlays). Without
-  it only counts/metrics are written (a stale mask/panels in the output folder
-  are removed). `run_metrics.json` alone determines completion.
+  `nucleus_instance_mask.tif`. Without it only counts/metrics + overview panels
+  are written (a stale mask in the output folder is removed). `run_metrics.json`
+  alone determines completion.
+- Overview panels (`panels.jpg` + `panels_regions.json`) are written **by
+  default: 5 random 500×500 regions** (`--regions 5 --region-size 500`; set
+  `--regions 0` to disable). They are rendered directly from the kept polygons
+  (same green boundary overlay as before), so no full-slide mask is built and
+  the cost is only a few seconds per slide (mostly reading 5 small image crops);
+  `timing_s.panels` records it. Regions are picked from a deterministic pool of
+  random candidates (seed = crc32(filename)), preferring non-overlapping
+  regions with ≥30 nuclei, then relaxing like the old `make_panels.py`.
 - GeoJSON is **not written by default**; add `--geojson` to emit
   `nucleus_segmentations.geojson` (a stale GeoJSON is removed when disabled).
 - `--candidates peaks` (default) is ~3× faster than `dense` with ~1.5% fewer nuclei.

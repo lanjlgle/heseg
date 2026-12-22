@@ -55,6 +55,8 @@ Outputs:
 ```
 out/
 ├── run_metrics.json                completion marker: providers, thresholds, timings, nucleus count
+├── panels.jpg                      default: 5 random 500×500 region overlays (--regions, 0 = off)
+├── panels_regions.json             default: picked regions [x, y, nuclei]
 ├── nucleus_instance_mask.tif       optional (--rasterize): uint32 instance mask (zlib)
 └── nucleus_segmentations.geojson   optional (--geojson): QuPath-compatible polygons, cell_id starts at 1
 ```
@@ -71,6 +73,7 @@ out/
 | `--provider` | auto | `tensorrt` > `cuda` > `dml` > `openvino` > `cpu` |
 | `--geojson` | off | also write `nucleus_segmentations.geojson` |
 | `--rasterize` | off | also draw polygons into `nucleus_instance_mask.tif` |
+| `--regions` / `--region-size` | 5 / 500 | overview panels (`panels.jpg` + `panels_regions.json`) rendered from kept polygons; 0 disables |
 | `--prob-thresh` | model | default 0.5 |
 | `--nms-thresh` | model | default 0.4 |
 | `--min-area` | 0 | drop polygons smaller than N pixels |
@@ -98,9 +101,12 @@ out/
    legacy `--workers` thread pool is still available but GIL-bound.
 4. **Streaming output + timing breakdown.** Counts are computed from the
    NMS-kept polygons, and `run_metrics.json` is written atomically as the last
-   step (completion marker). Rasterising polygons into a memmapped mask is
-   opt-in (`--rasterize`); GeoJSON serialisation is opt-in (`--geojson`) and
-   streams one feature at a time. `timing_s` records `tile_read`,
+   step (completion marker). Overview panels (`panels.jpg`, default 5 regions)
+   are rendered directly from the kept polygons: only polygons intersecting a
+   deterministic pool of random candidate windows are retained during the run,
+   so no full-slide mask is needed and memory stays small. Rasterising polygons
+   into a memmapped mask is opt-in (`--rasterize`); GeoJSON serialisation is
+   opt-in (`--geojson`) and streams one feature at a time. `timing_s` records `tile_read`,
    `inference`, `candidates`, `nms_wait`, `nms_compute` and the NMS internals
    (`nms_polygon_coords`, `nms_setup`, `nms_stage1`, `nms_stage2`,
    `nms_poly_build`, `nms_intersection`, `nms_grid`).

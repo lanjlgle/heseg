@@ -7,6 +7,7 @@ import multiprocessing as mp
 import os
 import sys
 import time
+import zlib
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ from .export import GeoJsonWriter, write_mask
 from .imaging import open_image, plan_tiles, read_tile
 from .infer import Engine, candidates_from_tile
 from .model import load_model_info
+from .panels import MARGIN as PANEL_MARGIN
+from .panels import make_candidates, render_panels, select_regions
 from .post import nms, polygon_coords, rasterize_into
 
 
@@ -46,6 +49,9 @@ class SegmentConfig:
     keep_work: bool = False
     rasterize: bool = False
     write_geojson: bool = False
+    panel_regions: int = 5
+    panel_size: int = 500
+    panel_seed: int | None = None
     verbose: bool = True
     roi: tuple[int, int, int, int] | None = None
 
@@ -202,6 +208,36 @@ def run_segment(cfg: SegmentConfig) -> dict:
         writer = None
         geo_path.unlink(missing_ok=True)
 
+    # Overview panels: 5 random regions drawn straight from kept polygons;
+    # no full-slide mask is needed. Old panel files are always replaced.
+    panel_n = max(0, int(cfg.panel_regions))
+    panel_size = int(cfg.panel_size)
+    panel_seed = cfg.panel_seed if cfg.panel_seed is not None else zlib.crc32(Path(cfg.image).name.encode("utf-8"))
+    panel_path = out_dir / "panels.jpg"
+    panel_json = out_dir / "panels_regions.json"
+    panel_path.unlink(missing_ok=True)
+    panel_json.unlink(missing_ok=True)
+    panel_cands: list[tuple[int, int]] = []
+    panel_counts: list[int] = []
+    panel_polys: list[list] = []
+    tile_cands = None
+    if panel_n > 0 and panel_size > 0 and specs:
+        panel_cands = make_candidates(h, w, panel_size, panel_seed)
+        panel_counts = [0] * len(panel_cands)
+        panel_polys = [[] for _ in panel_cands]
+        tile_cands = [[] for _ in specs]
+        oy_arr = np.array([s.oy for s in specs], dtype=np.int64)
+        ox_arr = np.array([s.ox for s in specs], dtype=np.int64)
+        for ci, (cx, cy) in enumerate(panel_cands):
+            hit = (
+                (oy_arr < cy + panel_size + PANEL_MARGIN)
+                & (oy_arr + cfg.tile > cy - PANEL_MARGIN)
+                & (ox_arr < cx + panel_size + PANEL_MARGIN)
+                & (ox_arr + cfg.tile > cx - PANEL_MARGIN)
+            )
+            for ti in np.nonzero(hit)[0]:
+                tile_cands[int(ti)].append(ci)
+
     next_id = 1
     n_nuclei = 0
     peak_candidates = 0
@@ -274,7 +310,27 @@ def run_segment(cfg: SegmentConfig) -> dict:
             except OSError:
                 pass
 
-    def consume_result(res, wait_dt: float = 0.0) -> None:
+    def collect_panel_polys(coords: np.ndarray, tile_idx: int | None) -> None:
+        if tile_cands is None or tile_idx is None or coords.shape[0] == 0:
+            return
+        cand_ids = tile_cands[tile_idx]
+        if not cand_ids:
+            return
+        ys, xs = coords[:, 0, :], coords[:, 1, :]
+        ymin, ymax = ys.min(axis=1), ys.max(axis=1)
+        xmin, xmax = xs.min(axis=1), xs.max(axis=1)
+        cy, cx = ys.mean(axis=1), xs.mean(axis=1)
+        for ci in cand_ids:
+            x, y = panel_cands[ci]
+            x1, y1 = x + panel_size, y + panel_size
+            inside = (cy >= y) & (cy < y1) & (cx >= x) & (cx < x1)
+            if inside.any():
+                panel_counts[ci] += int(inside.sum())
+            hit = (xmax >= x) & (xmin < x1) & (ymax >= y) & (ymin < y1)
+            if hit.any():
+                panel_polys[ci].append(coords[hit])
+
+    def consume_result(res, wait_dt: float = 0.0, tile_idx: int | None = None) -> None:
         nonlocal next_id, n_nuclei, t_post, t_raster, t_geo
         t_post += wait_dt
         coords, probs, st = res
@@ -292,6 +348,8 @@ def run_segment(cfg: SegmentConfig) -> dict:
             if coords.shape[0] == 0:
                 return
 
+        collect_panel_polys(coords, tile_idx)
+
         if mask is not None:
             t1 = time.perf_counter()
             ids = np.arange(next_id, next_id + coords.shape[0], dtype=mask_dtype)
@@ -305,10 +363,10 @@ def run_segment(cfg: SegmentConfig) -> dict:
         n_nuclei += coords.shape[0]
 
     def drain_one() -> None:
-        fut = pending.popleft()
+        fut, ti = pending.popleft()
         t1 = time.perf_counter()
         res = fut.result()
-        consume_result(res, time.perf_counter() - t1)
+        consume_result(res, time.perf_counter() - t1, ti)
 
     def refresh_cap() -> None:
         nonlocal pending_cap, last_cap_check
@@ -340,21 +398,24 @@ def run_segment(cfg: SegmentConfig) -> dict:
             )
             if cand is not None:
                 peak_candidates = max(peak_candidates, cand[0].shape[0])
-                jobs.append((cand[0], cand[1], cand[2], cand[3], nms_thresh, cfg.dup_dist))
+                jobs.append((
+                    (cand[0], cand[1], cand[2], cand[3], nms_thresh, cfg.dup_dist),
+                    b0 + k,
+                ))
         t_cand += time.perf_counter() - t1
 
         if pool is None:
-            for job in jobs:
+            for job, ti in jobs:
                 t1 = time.perf_counter()
                 res = _post_tile(job)
-                consume_result(res, time.perf_counter() - t1)
+                consume_result(res, time.perf_counter() - t1, ti)
         else:
             refresh_cap()
-            for job in jobs:
+            for job, ti in jobs:
                 refresh_cap()
                 while len(pending) >= pending_cap:
                     drain_one()
-                pending.append(pool.submit(_post_tile, job))
+                pending.append((pool.submit(_post_tile, job), ti))
 
         emit_progress(min(b0 + batch, len(specs)))
 
@@ -365,6 +426,20 @@ def run_segment(cfg: SegmentConfig) -> dict:
     if writer is not None:
         writer.close()
     t_loop_total = time.perf_counter() - t_loop
+
+    panel_error = None
+    t0 = time.perf_counter()
+    if panel_cands and panel_n > 0:
+        try:
+            idxs = select_regions(panel_cands, panel_counts, panel_n, panel_size)
+            selected = [
+                (panel_cands[i][0], panel_cands[i][1], panel_polys[i]) for i in idxs
+            ]
+            render_panels(src, selected, panel_size, out_dir / "panels")
+        except Exception as exc:
+            panel_error = f"{type(exc).__name__}: {exc}"
+            print(f"WARNING: panels failed: {panel_error}", file=sys.stderr, flush=True)
+    t_panels = time.perf_counter() - t0
 
     t0 = time.perf_counter()
     if mask is not None:
@@ -406,10 +481,14 @@ def run_segment(cfg: SegmentConfig) -> dict:
             "dtype": cfg.dtype,
             "rasterize": cfg.rasterize,
             "write_geojson": cfg.write_geojson,
+            "panel_regions": panel_n,
+            "panel_size": panel_size,
+            "panel_seed": panel_seed,
             "tiles": len(specs),
         },
         "nuclei": n_nuclei,
         "peak_candidates_per_tile": peak_candidates,
+        "panels_error": panel_error,
         "timing_s": {
             "model_load": round(t_model, 2),
             "image_load": round(t_load, 2),
@@ -429,6 +508,7 @@ def run_segment(cfg: SegmentConfig) -> dict:
             "nms_grid": round(nms_grid, 2),
             "nms_stage2_other": round(max(0.0, nms_stage2 - nms_poly_build - nms_inter - nms_grid), 2),
             "nms_other": round(max(0.0, nms_total - nms_setup - nms_stage1 - nms_stage2), 2),
+            "panels": round(t_panels, 2),
             "rasterize": round(t_raster, 2),
             "geojson_write": round(t_geo, 2),
             "mask_write": round(t_mask, 2),

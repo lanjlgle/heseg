@@ -12,10 +12,10 @@ Layout:
       images_segment/             output
         <image stem>/
           run_metrics.json        completion marker (written atomically at end)
+          panels.jpg              5 random region overviews (--regions, default 5)
+          panels_regions.json     picked regions [x, y, nuclei]
           nucleus_instance_mask.tif      (only with --rasterize)
           nucleus_segmentations.geojson  (only with --geojson)
-          panels.jpg              (only when a mask exists)
-          panels_regions.json     (only when a mask exists)
         counts.csv                one row per image
         regions.csv               one row per random region
 """
@@ -25,14 +25,12 @@ import csv
 import json
 import sys
 import time
-import zlib
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(KIT))
 
 from heseg.pipeline import SegmentConfig, run_segment  # noqa: E402
-from make_panels import make_panels  # noqa: E402
 
 EXTS = {".tif", ".tiff", ".svs", ".btf", ".jpg", ".jpeg", ".png"}
 
@@ -62,7 +60,12 @@ def parse_args(argv=None):
     p.add_argument("--rasterize", action="store_true", help="also write nucleus_instance_mask.tif")
     p.add_argument("--geojson", action="store_true", help="also write nucleus_segmentations.geojson")
     p.add_argument("--dup-dist", type=float, default=2.0)
-    p.add_argument("--regions", type=int, default=30)
+    p.add_argument(
+        "--regions",
+        type=int,
+        default=5,
+        help="overview panel regions written to panels.jpg (default 5; 0 = off)",
+    )
     p.add_argument("--region-size", type=int, default=500)
     p.add_argument("--force", action="store_true", help="re-segment even if outputs exist")
     p.add_argument("--limit", type=int, default=None, help="only first N images")
@@ -110,8 +113,6 @@ def process_folder(inp: Path, a) -> list:
         stem = img.stem
         od = out_dir / stem
         metrics_path = od / "run_metrics.json"
-        mask_path = od / "nucleus_instance_mask.tif"
-        panel_path = od / "panels.jpg"
         regions_path = od / "panels_regions.json"
 
         t0 = time.time()
@@ -139,6 +140,8 @@ def process_folder(inp: Path, a) -> list:
                 dup_dist=a.dup_dist,
                 rasterize=a.rasterize,
                 write_geojson=a.geojson,
+                panel_regions=a.regions,
+                panel_size=a.region_size,
                 verbose=not a.quiet,
             )
             try:
@@ -165,19 +168,14 @@ def process_folder(inp: Path, a) -> list:
                 print(f"[{idx}/{len(images)}] FAILED {img.name}: {msg}", file=sys.stderr, flush=True)
 
         picked = []
-        if status == "failed":
-            pass
-        elif not mask_path.exists():
-            # Mask rasterisation is opt-in; without a mask no panels are built.
-            panel_path.unlink(missing_ok=True)
-            regions_path.unlink(missing_ok=True)
-        elif a.force or not (panel_path.exists() and regions_path.exists()):
-            seed = zlib.crc32(img.name.encode("utf-8"))
-            if not a.quiet:
-                print(f"    panels: {a.regions} regions")
-            picked = make_panels(img, mask_path, od / "panels", a.regions, a.region_size, seed)
-        else:
-            picked = json.loads(regions_path.read_text(encoding="utf-8"))
+        if status != "failed" and regions_path.exists():
+            try:
+                picked = [
+                    tuple(int(v) for v in row)
+                    for row in json.loads(regions_path.read_text(encoding="utf-8"))
+                ]
+            except (OSError, ValueError, TypeError):
+                picked = []
 
         h, w = metrics.get("image_size", [None, None])
         rows.append(

@@ -9,7 +9,7 @@
 - 不依赖 Martian 调度，不依赖 Space Ranger 的 Python 代码；
 - 支持 **GPU（CUDA）**，也要能跑 CPU；
 - 批量处理一个或多个**文件夹**的图片，各自输出到同级 `<输入名>_segment`；
-- 每张图输出：`run_metrics.json`（始终写、完成标记）、可选掩膜（`--rasterize`，默认不写）、可选 GeoJSON（`--geojson`，默认不写）、计数 CSV（UTF-8 BOM）；掩膜开启时另生成 30 个随机 500×500 效果图；
+- 每张图输出：`run_metrics.json`（始终写、完成标记）、默认 5 个随机 500×500 效果图 `panels.jpg` + `panels_regions.json`（由保留多边形直接绘制，无需全片掩膜；`--regions 0` 关闭）、可选掩膜（`--rasterize`，默认不写）、可选 GeoJSON（`--geojson`，默认不写）、计数 CSV（UTF-8 BOM）；
 - 已分割过的图自动跳过；
 - 定时监控 heseg 运行进度（`heseg_monitor.py` → `HE_SEGMETNT_SUMMARY.xlsx`）。
 
@@ -43,7 +43,8 @@
 | `heseg/infer.py` | `Engine`（批量、OOM 折半）、候选提取（dense/peaks） |
 | `heseg/post.py` | `polygon_coords`、`nms`、`rasterize_into` |
 | `heseg/export.py` | 掩膜 TIFF、流式 GeoJSON（可选） |
-| `heseg/pipeline.py` | `run_segment`（主流程/计时）、`run_bench` |
+| `heseg/panels.py` | 默认 5 张效果图：候选窗口、选区域、直接由多边形渲染 `panels.jpg` + `panels_regions.json` |
+| `heseg/pipeline.py` | `run_segment`（主流程/计时/效果图/进程池 NMS）、`run_bench` |
 | `heseg/cli.py` | `heseg segment/bench/info` |
 | `segment_folder.py` | 批处理、跳过、CSV、调用 panels（支持多个输入文件夹） |
 | `make_panels.py` | 随机区域采样与拼图 |
@@ -59,7 +60,7 @@
 - **流式输出**：计数在 NMS 后得到；栅格化与 GeoJSON 均默认关闭，`--rasterize` 时用 memmap 画掩膜并写 `nucleus_instance_mask.tif`，`--geojson` 时逐条流式写多边形（关闭时删除输出目录里残留的旧文件（含 panels）；掩膜缺失时不生成/清理 panels。`run_metrics.json` 在全部成功后用临时文件 + `os.replace` 原子写入，是唯一完成标记；启动时先删旧 metrics 和旧 `.tmp`，计时拆为 `rasterize` / `geojson_write`，config 记录 `rasterize`/`write_geojson`。
 - **跳过**：`<输出>/<stem>/run_metrics.json` 存在即跳过（`--force` 强制）；与监控完成判定共用，不要求掩膜。跳过的图仍实时打印 `[i/N] skip ... (already segmented)`；结尾汇总不列 `[skipped]` 行。
 - **实时日志**：`segment_folder.py` 启动时把 stdout 设为行缓冲（`reconfigure(line_buffering=True)`）；重定向到 nohup/日志时，每个实际处理的样本开始时实时输出 `[i/N] segment <file>`，完成时输出 `[i/N] done <file>: <nuclei> nuclei in <s>`。tile 级进度仍只写 `progress.txt`。
-- **效果图**：`seed = crc32(文件名)`；优先非重叠、区域核数≥30，不够则逐级放宽到允许重叠/≥1 核。
+- **效果图**：默认 5 张（`--regions 5`，`--region-size 500`）；`seed = crc32(文件名)`；运行中只保留与 400 个随机候选窗口（含 256 px 余量）相交的多边形，结束后按中心计数优先选非重叠、核数≥30 的窗口，不够逐级放宽到允许重叠/≥1 核；`panels.render_panels` 直接读原图 5 个裁剪并栅格化局部多边形画绿色边界（无需全片掩膜，`timing_s.panels` 记录耗时）。旧 `make_panels.py`（基于掩膜的 CLI）保留但 `segment_folder.py` 不再调用。
 - **环境自包含**：kit 内置 CPython + venv，CUDA 11.8 用户态库放在 `env/`，`run.sh` 设 `LD_LIBRARY_PATH`。
 - **进度监控**：`heseg_monitor.py` 只统计 `--since`（默认 `2026-12-14`）及之后的日期目录、忽略非日期目录与无图项目；`X.ome.tif` 在 `X.tif` 存在时忽略；完成判定同“跳过”；输出 xlsx（列 `date, project, progress, status, updated_at`，`progress` = `已运行/Total`，TOTAL 行在最前，status 按状态着色：complete 绿 / in_progress 黄 / not_started 红）；目标被 Excel 占用时改写 `HE_SEGMETNT_SUMMARY.latest.xlsx` 回退并每轮重试。
 
@@ -118,7 +119,7 @@ nohup ./env/bin/python heseg_monitor.py $ROOT --interval 600 > $ROOT/heseg_monit
 | `--workers` | 0 | 旧 NMS 线程（0 = 关；GIL 导致多线程更慢，建议改用 `--nms-procs`） |
 | `--intra-threads` | 0 | ORT 线程；CPU 建议 32–64 |
 | `--candidates` / `--dup-dist` | peaks / 2.0 | dense 更保真更慢；dup 0 = 精确 NMS |
-| `--regions` / `--region-size` | 30 / 500 | 效果图 |
+| `--regions` / `--region-size` | 5 / 500 | 效果图（默认开启，0 = 关闭） |
 | `--geojson` | 关 | 是否额外写 `nucleus_segmentations.geojson` |
 | `--rasterize` | 关 | 是否栅格化并写 `nucleus_instance_mask.tif`（及 panels） |
 | `--provider` | auto | CUDA → ROCm → DML → OpenVINO → CPU（auto 不含 TRT） |
@@ -176,6 +177,7 @@ CPU 线程扫描（1024² 瓦片）：4/8/16/32/64/192 → 297/278/211/182/179/1
 - **2026-12-17（晚3）**：默认不再写 GeoJSON（`SegmentConfig.write_geojson=False`，`--geojson` 开启；`heseg segment` 与 `segment_folder.py` 均加该开关）。关闭时删除输出目录残留的旧 `nucleus_segmentations.geojson`；`run_metrics.json` 的 timing 拆为 `rasterize` / `geojson_write`，config 增加 `write_geojson`。已部署 kit。
 - **2026-12-17（晚4）**：默认同时跳过栅格化（`SegmentConfig.rasterize=False`，`--rasterize` 开启），不再创建 memmap/不写 `nucleus_instance_mask.tif`，无掩膜时不生成 panels；`run_metrics.json` 改为启动先删旧文件、结束时临时文件原子替换，作为唯一完成标记；`segment_folder.py` 跳过判定与 `heseg_monitor.py` 的 `heseg_done()` 均改为只看 `run_metrics.json`。本地验证：默认输出仅 `progress.txt` + `run_metrics.json`（旧掩膜/GeoJSON 被清理）、`--rasterize` 正常出掩膜+panels、`--geojson` 可单独开启、批处理二次运行 skipped、`_verify/test_monitor2.py` 全通过。已部署 kit 并重启监控常驻进程加载新逻辑（在跑的旧 `segment_folder.py` 进程需自然结束/重启后生效）。
 - **2026-12-21**：`segment_folder.py` 的 nohup 日志改进：stdout 行缓冲，nohup/重定向时实时输出每个实际处理样本的 `segment` / `done` 记录；跳过（已有 `run_metrics.json`）的样本仍实时打印 `[i/N] skip ... (already segmented)`（后续恢复，结尾汇总不含 skipped 行）。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `segment_folder.py.bak_20261221_realtime` / `.bak_20261221_skiprestore`）。
+- **2026-12-22（2）**：恢复效果图且不再依赖掩膜：默认 5 张（`--regions 5` / `--region-size 500`，`0` = 关闭），由保留多边形直接绘制（新增 `heseg/panels.py`：400 个随机候选窗口 + 256 px 余量收集相交多边形，`seed=crc32(文件名)`，优先非重叠且核数≥30，再逐级放宽；只读原图 5 个裁剪并在局部掩膜画绿色边界）。`pipeline.py` 新增 `timing_s.panels`、config `panel_regions`/`panel_size`/`panel_seed`、`panels_error`，启动时清理旧 panels，`--regions 0` 不生成；`segment_folder.py` 不再调用 `make_panels`，改为读取 `panels_regions.json` 生成 counts/regions CSV；`heseg/cli.py` 与 `segment_folder.py` 的 `--regions` 默认 30→5。验证：服务器 ROI 2048²（loadavg≈600）默认输出 5 张 `panels.jpg`+`panels_regions.json`，nuclei=4328 不变，`timing_s.panels=7.25 s`（含首次导入与 NAS 读图，正常负载更低）；`--regions 0` 旧 panels 被删且耗时 0；segment_folder 跳过路径正确读 regions json 写 CSV。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `.bak_20261222_panels`，新增 `heseg/panels.py`）。
 - **2026-12-22**：性能剖析与 NMS 并行：`post.nms()` 加可选 `stats` 分阶段计时（polygon_coords/setup/stage1/stage2/poly_build/intersection/grid），`pipeline.run_segment` 增加 `tile_read`/`candidates`/`nms_compute` 等计时与 config 环境信息；新增 `--nms-procs`（默认 0 = auto：按 affinity/cgroup/loadavg 选 2–4 个低优先级 nice+10 进程，forkserver/spawn，有界队列，auto 每 30 s 按 loadavg 降在途并发到 1–3，忙时仍保留 1 个后台 worker 与推理重叠、不退回串行；1=串行；>1=固定），与 GPU/CPU 推理流水线重叠；算法与结果不变。`heseg/README.md`、`README_kit.md` 同步。验证：本地 Windows spawn 与服务器 forkserver 合成用例均与串行结果完全一致；服务器 ROI（60000,40000,2048,2048，CPU intra 8，9 tiles，loadavg≈600）serial / auto(pool 2, cap 1) / `--nms-procs 3` 核数均为 4328，auto 时 `nms_wait` 2.47→0.92 s、`loop_total` 10.12→8.92 s。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `.bak_20261222_nmspool`）。
 
 ## 10. 下一步（可选）

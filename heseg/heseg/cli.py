@@ -62,6 +62,13 @@ def _common(p: argparse.ArgumentParser) -> None:
         help="cheap centre-duplicate radius in px (0 = exact geometric NMS only)",
     )
     p.add_argument("--min-area", type=float, default=0.0, help="drop nuclei below this area (px)")
+    p.add_argument(
+        "--regions",
+        type=int,
+        default=5,
+        help="overview panel regions written to panels.jpg (default 5; 0 = off)",
+    )
+    p.add_argument("--region-size", type=int, default=500)
     p.add_argument("--limit-tiles", type=int, default=None, help="only process first N tiles")
     p.add_argument("--roi", default=None, help="x0,y0,w,h to process only a region of the image")
     p.add_argument(
@@ -117,6 +124,8 @@ def make_cfg(a: argparse.Namespace) -> SegmentConfig:
         keep_work=a.keep_work,
         rasterize=a.rasterize,
         write_geojson=a.geojson,
+        panel_regions=a.regions,
+        panel_size=a.region_size,
         verbose=not a.quiet,
         roi=roi,
         candidates=a.candidates,
