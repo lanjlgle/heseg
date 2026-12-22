@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 from skimage.draw import polygon as draw_polygon
 
@@ -33,6 +35,7 @@ def nms(
     thresh: float,
     cell: int = 16,
     dup_dist: float = 3.0,
+    stats: dict | None = None,
 ) -> np.ndarray:
     """Greedy NMS by descending score; overlap = inter / min(area).
 
@@ -40,11 +43,20 @@ def nms(
     1. candidates closer than ``dup_dist`` to a better one are dropped without
        geometry (these are the many pixels of the same nucleus plateau);
     2. the survivors are compared against kept polygons only, via a spatial hash.
+
+    If ``stats`` is a dict, per-stage seconds are accumulated into it.
     """
     from shapely.geometry import Polygon
 
+    t_start = time.perf_counter() if stats is not None else 0.0
+
+    def add(key: str, dt: float) -> None:
+        stats[key] = stats.get(key, 0.0) + dt
+
     n = len(probs)
     if n == 0:
+        if stats is not None:
+            add("nms_total", time.perf_counter() - t_start)
         return np.empty(0, dtype=np.int64)
 
     ys, xs = coords[:, 0, :], coords[:, 1, :]
@@ -54,8 +66,11 @@ def nms(
     areas = polygon_areas(coords)
 
     order = np.argsort(-probs, kind="stable")
+    if stats is not None:
+        add("setup", time.perf_counter() - t_start)
 
     # stage 1: centre de-duplication
+    t1 = time.perf_counter() if stats is not None else 0.0
     survivors: list[int] = []
     if dup_dist and dup_dist > 0:
         d2 = dup_dist * dup_dist
@@ -82,15 +97,24 @@ def nms(
                 survivors.append(int(i))
     else:
         survivors = [int(i) for i in order]
+    if stats is not None:
+        add("stage1", time.perf_counter() - t1)
 
     poly_cache: dict[int, object] = {}
 
     def poly(i):
         p = poly_cache.get(i)
         if p is None:
-            p = Polygon(np.column_stack([xs[i], ys[i]]))
-            if not p.is_valid:
-                p = p.buffer(0)
+            if stats is not None:
+                t0 = time.perf_counter()
+                p = Polygon(np.column_stack([xs[i], ys[i]]))
+                if not p.is_valid:
+                    p = p.buffer(0)
+                add("poly_build", time.perf_counter() - t0)
+            else:
+                p = Polygon(np.column_stack([xs[i], ys[i]]))
+                if not p.is_valid:
+                    p = p.buffer(0)
             poly_cache[i] = p
         return p
 
@@ -98,7 +122,9 @@ def nms(
     kept: list[int] = []
 
     # stage 2: geometric NMS against kept polygons only
+    t2 = time.perf_counter() if stats is not None else 0.0
     for i in survivors:
+        tg = time.perf_counter() if stats is not None else 0.0
         r0, r1 = int(ymin[i] // cell), int(ymax[i] // cell)
         c0, c1 = int(xmin[i] // cell), int(xmax[i] // cell)
 
@@ -108,6 +134,8 @@ def nms(
                 lst = grid.get((r, c))
                 if lst:
                     neighbours.update(lst)
+        if stats is not None:
+            add("grid", time.perf_counter() - tg)
 
         hit = False
         if neighbours:
@@ -121,16 +149,28 @@ def nms(
                 aj = areas[j]
                 if aj <= 0 or ai <= 0:
                     continue
-                inter = pi.intersection(poly(j)).area
+                pj = poly(j)
+                if stats is not None:
+                    t0 = time.perf_counter()
+                    inter = pi.intersection(pj).area
+                    add("intersection", time.perf_counter() - t0)
+                else:
+                    inter = pi.intersection(pj).area
                 if inter > 0 and inter / min(ai, aj) > thresh:
                     hit = True
                     break
 
         if not hit:
             kept.append(i)
+            tg = time.perf_counter() if stats is not None else 0.0
             for r in range(r0, r1 + 1):
                 for c in range(c0, c1 + 1):
                     grid.setdefault((r, c), []).append(i)
+            if stats is not None:
+                add("grid", time.perf_counter() - tg)
+    if stats is not None:
+        add("stage2", time.perf_counter() - t2)
+        add("nms_total", time.perf_counter() - t_start)
 
     return np.asarray(kept, dtype=np.int64)
 

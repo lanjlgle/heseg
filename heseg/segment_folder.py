@@ -47,6 +47,12 @@ def parse_args(argv=None):
     p.add_argument("--batch", type=int, default=0)
     p.add_argument("--workers", type=int, default=0)
     p.add_argument(
+        "--nms-procs",
+        type=int,
+        default=0,
+        help="NMS worker processes: 0 = auto (2-4, contention-aware), 1 = serial, >1 = fixed",
+    )
+    p.add_argument(
         "--intra-threads",
         type=int,
         default=0,
@@ -126,6 +132,7 @@ def process_folder(inp: Path, a) -> list:
                 overlap=a.overlap,
                 batch=a.batch,
                 workers=a.workers,
+                nms_procs=a.nms_procs,
                 intra_threads=a.intra_threads,
                 provider=a.provider,
                 candidates=a.candidates,

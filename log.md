@@ -54,7 +54,8 @@
 - **核心归属瓦片**：瓦片间重叠 `overlap`，上下文按中点切分；每个像素只属于一个瓦片“核心”，核中心只被一个瓦片输出，避免跨瓦片去重。
 - **批量推理**：一次 `session.run` 喂 B 张 1024² 瓦片；OOM 时自动折半重试。`--batch 0` = CPU 1 / GPU 8。
 - **候选**：`peaks`（局部极大值，默认，快 ~3×、少 ~1.5% 核）或 `dense`（每像素，Space Ranger 同款）。
-- **NMS**：`intersection / min(area) > 0.4`；先按中心距离 `--dup-dist` 去重，再只与已保留多边形求交（空间哈希）。
+- **NMS**：`intersection / min(area) > 0.4`；先按中心距离 `--dup-dist` 去重，再只与已保留多边形求交（空间哈希）。默认小进程池并行（`--nms-procs 0` = auto：按 CPU affinity/cgroup 配额/loadavg 选 2–4 个 worker，`nice +10`，`forkserver`/`spawn`；有界在途队列；auto 每 30 s 按 loadavg 自适应降在途并发到 1–3（忙时保留 1 个后台 worker 与推理重叠，不退回串行）；`1` = 串行，`>1` = 固定进程数）；结果与串行一致。旧 `--workers` 线程池保留但受 GIL 限制。
+- **内部计时**：`run_metrics.json` 的 `timing_s` 记录 `tile_read`、`inference`、`candidates`、`nms_wait`、`nms_compute` 以及 NMS 内部 `nms_polygon_coords` / `nms_setup` / `nms_stage1` / `nms_stage2` / `nms_poly_build` / `nms_intersection` / `nms_grid` / `nms_stage2_other` / `nms_other`；config 记录 `nms_procs`、`nms_pool_size`、`nms_mode`、`cpus_available`、`loadavg_start`。
 - **流式输出**：计数在 NMS 后得到；栅格化与 GeoJSON 均默认关闭，`--rasterize` 时用 memmap 画掩膜并写 `nucleus_instance_mask.tif`，`--geojson` 时逐条流式写多边形（关闭时删除输出目录里残留的旧文件（含 panels）；掩膜缺失时不生成/清理 panels。`run_metrics.json` 在全部成功后用临时文件 + `os.replace` 原子写入，是唯一完成标记；启动时先删旧 metrics 和旧 `.tmp`，计时拆为 `rasterize` / `geojson_write`，config 记录 `rasterize`/`write_geojson`。
 - **跳过**：`<输出>/<stem>/run_metrics.json` 存在即跳过（`--force` 强制）；与监控完成判定共用，不要求掩膜。跳过的图仍实时打印 `[i/N] skip ... (already segmented)`；结尾汇总不列 `[skipped]` 行。
 - **实时日志**：`segment_folder.py` 启动时把 stdout 设为行缓冲（`reconfigure(line_buffering=True)`）；重定向到 nohup/日志时，每个实际处理的样本开始时实时输出 `[i/N] segment <file>`，完成时输出 `[i/N] done <file>: <nuclei> nuclei in <s>`。tile 级进度仍只写 `progress.txt`。
@@ -113,7 +114,8 @@ nohup ./env/bin/python heseg_monitor.py $ROOT --interval 600 > $ROOT/heseg_monit
 |---|---|---|
 | `--tile` / `--overlap` | 1024 / 128 | tile 需为 16 倍数；overlap 要大于核半径 |
 | `--batch` | 0 | CPU 1 / GPU 8；CPU 实测 batch=1 最优 |
-| `--workers` | 0 | NMS 线程；GIL 导致多线程更慢 |
+| `--nms-procs` | 0 | NMS 进程数：0 = auto（2–4，感知争抢），1 = 串行，>1 = 固定 |
+| `--workers` | 0 | 旧 NMS 线程（0 = 关；GIL 导致多线程更慢，建议改用 `--nms-procs`） |
 | `--intra-threads` | 0 | ORT 线程；CPU 建议 32–64 |
 | `--candidates` / `--dup-dist` | peaks / 2.0 | dense 更保真更慢；dup 0 = 精确 NMS |
 | `--regions` / `--region-size` | 30 / 500 | 效果图 |
@@ -174,6 +176,7 @@ CPU 线程扫描（1024² 瓦片）：4/8/16/32/64/192 → 297/278/211/182/179/1
 - **2026-12-17（晚3）**：默认不再写 GeoJSON（`SegmentConfig.write_geojson=False`，`--geojson` 开启；`heseg segment` 与 `segment_folder.py` 均加该开关）。关闭时删除输出目录残留的旧 `nucleus_segmentations.geojson`；`run_metrics.json` 的 timing 拆为 `rasterize` / `geojson_write`，config 增加 `write_geojson`。已部署 kit。
 - **2026-12-17（晚4）**：默认同时跳过栅格化（`SegmentConfig.rasterize=False`，`--rasterize` 开启），不再创建 memmap/不写 `nucleus_instance_mask.tif`，无掩膜时不生成 panels；`run_metrics.json` 改为启动先删旧文件、结束时临时文件原子替换，作为唯一完成标记；`segment_folder.py` 跳过判定与 `heseg_monitor.py` 的 `heseg_done()` 均改为只看 `run_metrics.json`。本地验证：默认输出仅 `progress.txt` + `run_metrics.json`（旧掩膜/GeoJSON 被清理）、`--rasterize` 正常出掩膜+panels、`--geojson` 可单独开启、批处理二次运行 skipped、`_verify/test_monitor2.py` 全通过。已部署 kit 并重启监控常驻进程加载新逻辑（在跑的旧 `segment_folder.py` 进程需自然结束/重启后生效）。
 - **2026-12-21**：`segment_folder.py` 的 nohup 日志改进：stdout 行缓冲，nohup/重定向时实时输出每个实际处理样本的 `segment` / `done` 记录；跳过（已有 `run_metrics.json`）的样本仍实时打印 `[i/N] skip ... (already segmented)`（后续恢复，结尾汇总不含 skipped 行）。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `segment_folder.py.bak_20261221_realtime` / `.bak_20261221_skiprestore`）。
+- **2026-12-22**：性能剖析与 NMS 并行：`post.nms()` 加可选 `stats` 分阶段计时（polygon_coords/setup/stage1/stage2/poly_build/intersection/grid），`pipeline.run_segment` 增加 `tile_read`/`candidates`/`nms_compute` 等计时与 config 环境信息；新增 `--nms-procs`（默认 0 = auto：按 affinity/cgroup/loadavg 选 2–4 个低优先级 nice+10 进程，forkserver/spawn，有界队列，auto 每 30 s 按 loadavg 降在途并发到 1–3，忙时仍保留 1 个后台 worker 与推理重叠、不退回串行；1=串行；>1=固定），与 GPU/CPU 推理流水线重叠；算法与结果不变。`heseg/README.md`、`README_kit.md` 同步。验证：本地 Windows spawn 与服务器 forkserver 合成用例均与串行结果完全一致；服务器 ROI（60000,40000,2048,2048，CPU intra 8，9 tiles，loadavg≈600）serial / auto(pool 2, cap 1) / `--nms-procs 3` 核数均为 4328，auto 时 `nms_wait` 2.47→0.92 s、`loop_total` 10.12→8.92 s。已部署 gkhzr0024 `biosoft/heseg_kit`（旧文件备份 `.bak_20261222_nmspool`）。
 
 ## 10. 下一步（可选）
 

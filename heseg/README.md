@@ -66,7 +66,8 @@ out/
 | `--tile` | 1024 | tile size; must be a multiple of `grid * 2^depth` (16 for the 10x model) |
 | `--overlap` | 128 | context on each side; must exceed the largest nucleus radius |
 | `--batch` | 8 | tiles per ONNX call; the main GPU knob |
-| `--workers` | 0 | threads for NMS; 0 = serial |
+| `--nms-procs` | 0 | NMS worker processes: 0 = auto (2–4, contention-aware), 1 = serial, >1 = fixed |
+| `--workers` | 0 | legacy NMS worker threads (0 = off; prefer `--nms-procs`) |
 | `--provider` | auto | `tensorrt` > `cuda` > `dml` > `openvino` > `cpu` |
 | `--geojson` | off | also write `nucleus_segmentations.geojson` |
 | `--rasterize` | off | also draw polygons into `nucleus_instance_mask.tif` |
@@ -87,12 +88,22 @@ out/
 3. **Per-tile NMS.** Candidates are thresholded, polygons are built from the
    star-convex rays, and greedy NMS uses `intersection / min(area)` > 0.4 — the
    same criterion Space Ranger uses. NMS runs per tile, which makes it
-   embarrassingly parallel (`--workers`).
-4. **Streaming output.** Counts are computed from the NMS-kept polygons, and
-   `run_metrics.json` is written atomically as the last step (completion
-   marker). Rasterising polygons into a memmapped mask is opt-in
-   (`--rasterize`); GeoJSON serialisation is opt-in (`--geojson`) and streams
-   one feature at a time.
+   embarrassingly parallel. By default a small low-priority process pool
+   (`--nms-procs 0` = auto, 2–4 workers chosen from affinity/cgroup quota/load
+   average; workers `nice +10`) overlaps NMS with the next batch's inference;
+   the in-flight queue is bounded and auto mode shrinks concurrency (down to
+   1 in-flight tile) when the host is busy, while still overlapping one
+   background worker with inference. `--nms-procs 1` is serial, `>1` fixes
+   the process count; the
+   legacy `--workers` thread pool is still available but GIL-bound.
+4. **Streaming output + timing breakdown.** Counts are computed from the
+   NMS-kept polygons, and `run_metrics.json` is written atomically as the last
+   step (completion marker). Rasterising polygons into a memmapped mask is
+   opt-in (`--rasterize`); GeoJSON serialisation is opt-in (`--geojson`) and
+   streams one feature at a time. `timing_s` records `tile_read`,
+   `inference`, `candidates`, `nms_wait`, `nms_compute` and the NMS internals
+   (`nms_polygon_coords`, `nms_setup`, `nms_stage1`, `nms_stage2`,
+   `nms_poly_build`, `nms_intersection`, `nms_grid`).
 
 ## Verified parity
 

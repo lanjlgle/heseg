@@ -46,7 +46,7 @@ setup the kit is offline-capable.
 
 # options
 --tile 1024 --overlap 128 --batch 0 --candidates peaks --dup-dist 2
---rasterize --geojson --regions 30 --region-size 500 --force --limit N --quiet
+--nms-procs 0 --rasterize --geojson --regions 30 --region-size 500 --force --limit N --quiet
 ```
 
 Output layout:
@@ -149,6 +149,8 @@ Per-tile inference: ~45–58 ms (GPU) vs ~187 ms (CPU).
 - GeoJSON is **not written by default**; add `--geojson` to emit
   `nucleus_segmentations.geojson` (a stale GeoJSON is removed when disabled).
 - `--candidates peaks` (default) is ~3× faster than `dense` with ~1.5% fewer nuclei.
+- NMS runs in a small low-priority process pool by default (`--nms-procs 0` = auto 2–4 workers, chosen from CPU affinity/cgroup quota/load average; `nice +10`; bounded in-flight queue; auto mode reduces in-flight concurrency to 1 when the host is busy, but keeps one background worker overlapping inference). `--nms-procs 1` forces serial, `>1` fixes the count. Results are identical to serial (algorithm unchanged). For CPU inference set `--intra-threads` (e.g. 32) so spare cores remain for NMS workers.
+- `run_metrics.json` now includes detailed timing buckets: `tile_read`, `inference`, `candidates`, `nms_wait`, `nms_compute`, `nms_polygon_coords`, `nms_setup`, `nms_stage1`, `nms_stage2`, `nms_poly_build`, `nms_intersection`, `nms_grid`, plus config fields `nms_procs`, `nms_pool_size`, `nms_mode`, `cpus_available`, `loadavg_start`.
 - Whole-slide masks are ~50–55 MB compressed (uint32 instance ids).
 - Malformed JPEG tiles (e.g. SOF height 255 instead of 256 in some KFBIO slides
   taller than 65535 px) are decoded tile-by-tile with zero padding as a

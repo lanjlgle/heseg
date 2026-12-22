@@ -38,7 +38,13 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--tile", type=int, default=1024, help="tile size in pixels (default 1024)")
     p.add_argument("--overlap", type=int, default=128, help="tile overlap/context (default 128)")
     p.add_argument("--batch", type=int, default=0, help="tiles per ONNX run; 0 = auto (1 CPU / 8 GPU)")
-    p.add_argument("--workers", type=int, default=0, help="NMS worker threads (0 = serial)")
+    p.add_argument("--workers", type=int, default=0, help="legacy NMS worker threads (0 = off; prefer --nms-procs)")
+    p.add_argument(
+        "--nms-procs",
+        type=int,
+        default=0,
+        help="NMS worker processes: 0 = auto (2-4, contention-aware), 1 = serial, >1 = fixed",
+    )
     p.add_argument(
         "--provider",
         default="auto",
@@ -96,6 +102,7 @@ def make_cfg(a: argparse.Namespace) -> SegmentConfig:
         overlap=a.overlap,
         batch=a.batch,
         workers=a.workers,
+        nms_procs=a.nms_procs,
         provider=a.provider,
         device_id=a.device_id,
         intra_threads=a.intra_threads,

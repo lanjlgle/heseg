@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import os
 import sys
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +30,7 @@ class SegmentConfig:
     overlap: int = 128
     batch: int = 8
     workers: int = 0
+    nms_procs: int = 0
     provider: str = "auto"
     device_id: int = 0
     intra_threads: int = 0
@@ -50,10 +52,91 @@ class SegmentConfig:
 
 def _post_tile(args):
     points, probs, dists, in_core, nms_thresh, dup_dist = args
+    t0 = time.perf_counter()
     coords = polygon_coords(points, dists)
-    keep = nms(coords, probs, nms_thresh, dup_dist=dup_dist)
+    stats = {"polygon_coords": time.perf_counter() - t0}
+    keep = nms(coords, probs, nms_thresh, dup_dist=dup_dist, stats=stats)
     keep = keep[in_core[keep]]
-    return coords[keep], probs[keep]
+    stats["post_total"] = time.perf_counter() - t0
+    return coords[keep], probs[keep], stats
+
+
+def _nms_worker_init(nice: int) -> None:
+    """Make background NMS workers yield to the main inference path/others."""
+    if nice and hasattr(os, "nice"):
+        try:
+            os.nice(nice)
+        except OSError:
+            pass
+
+
+def _available_cpus() -> int:
+    """CPUs we may actually run on: affinity, capped by cgroup quota."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    try:  # cgroup v2: "max 100000" or "200000 100000"
+        parts = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            q, p = int(parts[0]), int(parts[1])
+            if q > 0 and p > 0:
+                n = min(n, max(1, q // p))
+    except (OSError, ValueError):
+        pass
+    try:  # cgroup v1
+        q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+        p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+        if q > 0 and p > 0:
+            n = min(n, max(1, q // p))
+    except (OSError, ValueError):
+        pass
+    return max(1, n)
+
+
+def _loadavg() -> tuple[float, float, float]:
+    try:
+        return os.getloadavg()
+    except (AttributeError, OSError):
+        return (0.0, 0.0, 0.0)
+
+
+def _choose_nms_procs(avail: int, cpu_only: bool, intra_threads: int) -> int:
+    """Auto NMS process-pool size: small (2-4) and contention-aware.
+
+    Never disables the pool on a busy host (only when we truly have 1 CPU):
+    even one background NMS worker overlaps post-processing with GPU/ORT
+    inference; ``_adaptive_cap`` throttles the number of in-flight tiles.
+    """
+    if avail <= 1:
+        return 1
+    ratio = _loadavg()[0] / max(1, avail)
+    if cpu_only:
+        ort = intra_threads if intra_threads and intra_threads > 0 else avail
+        spare = avail - ort
+    else:
+        spare = avail
+    if ratio >= 1.5 or spare <= 0:
+        return 2
+    if spare >= 8 and ratio < 0.5:
+        return 4
+    if spare >= 4 and ratio < 0.7:
+        return 3
+    return 2
+
+
+def _adaptive_cap(pool_size: int, avail: int) -> int:
+    """Runtime in-flight limit for auto mode; shrinks when the host is busy."""
+    if pool_size <= 1:
+        return 1
+    ratio = _loadavg()[0] / max(1, avail)
+    if ratio >= 1.5:
+        return 1
+    if ratio >= 1.0:
+        return max(1, min(2, pool_size))
+    if ratio >= 0.7:
+        return max(1, min(3, pool_size))
+    return pool_size
 
 
 def run_segment(cfg: SegmentConfig) -> dict:
@@ -124,12 +207,46 @@ def run_segment(cfg: SegmentConfig) -> dict:
     peak_candidates = 0
     t_infer = 0.0
     t_post = 0.0
+    t_read = 0.0
+    t_cand = 0.0
     t_raster = 0.0
     t_geo = 0.0
+    nms_stats: dict[str, float] = {}
 
-    pool = ThreadPoolExecutor(max_workers=cfg.workers) if cfg.workers and cfg.workers > 1 else None
+    avail = _available_cpus()
+    load_start = _loadavg()
+    cpu_only = engine.providers == ["CPUExecutionProvider"]
+    nms_auto = cfg.nms_procs == 0
+    if cfg.workers and cfg.workers > 1 and cfg.nms_procs == 0:
+        # Legacy explicit thread pool (kept for backwards compatibility).
+        pool = ThreadPoolExecutor(max_workers=cfg.workers)
+        nms_mode = "threads"
+        nms_pool_size = cfg.workers
+    else:
+        if cfg.nms_procs == 1:
+            nms_pool_size = 1
+        elif cfg.nms_procs > 1:
+            nms_pool_size = cfg.nms_procs
+        else:
+            nms_pool_size = _choose_nms_procs(avail, cpu_only, cfg.intra_threads)
+            if len(specs) < 4:  # process startup is not worth it for tiny runs
+                nms_pool_size = 1
+        if nms_pool_size > 1:
+            ctx = mp.get_context("forkserver" if os.name == "posix" else "spawn")
+            pool = ProcessPoolExecutor(
+                max_workers=nms_pool_size,
+                mp_context=ctx,
+                initializer=_nms_worker_init,
+                initargs=(10,),
+            )
+            nms_mode = "processes"
+        else:
+            pool = None
+            nms_mode = "serial"
+    nms_workers = nms_pool_size if pool is not None else 0
     pending: deque = deque()
-    max_pending = max(2 * batch, 4)
+    pending_cap = nms_pool_size if not nms_auto else _adaptive_cap(nms_pool_size, avail)
+    last_cap_check = time.monotonic()
 
     # Progress reporting: on a terminal refresh one line in place (throttled to
     # 1/s); when stdout is redirected (nohup/log) print nothing per batch and
@@ -157,46 +274,64 @@ def run_segment(cfg: SegmentConfig) -> dict:
             except OSError:
                 pass
 
-    def drain(block_all: bool = False):
+    def consume_result(res, wait_dt: float = 0.0) -> None:
         nonlocal next_id, n_nuclei, t_post, t_raster, t_geo
-        while pending and (block_all or len(pending) >= max_pending):
-            fut = pending.popleft()
-            t1 = time.perf_counter()
-            coords, probs = fut.result()
-            t_post += time.perf_counter() - t1
+        t_post += wait_dt
+        coords, probs, st = res
+        for k, v in st.items():
+            nms_stats[k] = nms_stats.get(k, 0.0) + v
 
+        if coords.shape[0] == 0:
+            return
+        if cfg.min_area > 0:
+            from .post import polygon_areas
+
+            areas = polygon_areas(coords)
+            keep = areas >= cfg.min_area
+            coords, probs = coords[keep], probs[keep]
             if coords.shape[0] == 0:
-                continue
-            if cfg.min_area > 0:
-                from .post import polygon_areas
+                return
 
-                areas = polygon_areas(coords)
-                keep = areas >= cfg.min_area
-                coords, probs = coords[keep], probs[keep]
-                if coords.shape[0] == 0:
-                    continue
+        if mask is not None:
+            t1 = time.perf_counter()
+            ids = np.arange(next_id, next_id + coords.shape[0], dtype=mask_dtype)
+            rasterize_into(mask, coords, ids)
+            t_raster += time.perf_counter() - t1
+        if writer is not None:
+            t1 = time.perf_counter()
+            writer.add(coords, next_id)
+            t_geo += time.perf_counter() - t1
+        next_id += coords.shape[0]
+        n_nuclei += coords.shape[0]
 
-            if mask is not None:
-                t1 = time.perf_counter()
-                ids = np.arange(next_id, next_id + coords.shape[0], dtype=mask_dtype)
-                rasterize_into(mask, coords, ids)
-                t_raster += time.perf_counter() - t1
-            if writer is not None:
-                t1 = time.perf_counter()
-                writer.add(coords, next_id)
-                t_geo += time.perf_counter() - t1
-            next_id += coords.shape[0]
-            n_nuclei += coords.shape[0]
+    def drain_one() -> None:
+        fut = pending.popleft()
+        t1 = time.perf_counter()
+        res = fut.result()
+        consume_result(res, time.perf_counter() - t1)
+
+    def refresh_cap() -> None:
+        nonlocal pending_cap, last_cap_check
+        if pool is None or not nms_auto:
+            return
+        now = time.monotonic()
+        if now - last_cap_check < 30.0:
+            return
+        last_cap_check = now
+        pending_cap = _adaptive_cap(nms_pool_size, avail)
 
     t_loop = time.perf_counter()
     for b0 in range(0, len(specs), batch):
         batch_specs = specs[b0 : b0 + batch]
+        t1 = time.perf_counter()
         tiles = np.stack([read_tile(src, s.oy, s.ox, cfg.tile) for s in batch_specs])
+        t_read += time.perf_counter() - t1
 
         t1 = time.perf_counter()
         prob, dist = engine.run_batch(tiles)
         t_infer += time.perf_counter() - t1
 
+        t1 = time.perf_counter()
         jobs = []
         for k, spec in enumerate(batch_specs):
             cand = candidates_from_tile(
@@ -206,23 +341,27 @@ def run_segment(cfg: SegmentConfig) -> dict:
             if cand is not None:
                 peak_candidates = max(peak_candidates, cand[0].shape[0])
                 jobs.append((cand[0], cand[1], cand[2], cand[3], nms_thresh, cfg.dup_dist))
+        t_cand += time.perf_counter() - t1
 
         if pool is None:
             for job in jobs:
                 t1 = time.perf_counter()
                 res = _post_tile(job)
-                t_post += time.perf_counter() - t1
-                pending.append(_Done(res))
+                consume_result(res, time.perf_counter() - t1)
         else:
+            refresh_cap()
             for job in jobs:
+                refresh_cap()
+                while len(pending) >= pending_cap:
+                    drain_one()
                 pending.append(pool.submit(_post_tile, job))
-        drain()
 
         emit_progress(min(b0 + batch, len(specs)))
 
-    drain(block_all=True)
+    while pending:
+        drain_one()
     if pool is not None:
-        pool.shutdown()
+        pool.shutdown(wait=True)
     if writer is not None:
         writer.close()
     t_loop_total = time.perf_counter() - t_loop
@@ -236,6 +375,13 @@ def run_segment(cfg: SegmentConfig) -> dict:
     if not cfg.keep_work:
         work.unlink(missing_ok=True)
 
+    nms_total = nms_stats.get("nms_total", 0.0)
+    nms_setup = nms_stats.get("setup", 0.0)
+    nms_stage1 = nms_stats.get("stage1", 0.0)
+    nms_stage2 = nms_stats.get("stage2", 0.0)
+    nms_poly_build = nms_stats.get("poly_build", 0.0)
+    nms_inter = nms_stats.get("intersection", 0.0)
+    nms_grid = nms_stats.get("grid", 0.0)
     metrics = {
         "image": str(cfg.image),
         "image_size": [h, w],
@@ -247,6 +393,11 @@ def run_segment(cfg: SegmentConfig) -> dict:
             "overlap": cfg.overlap,
             "batch": batch,
             "workers": cfg.workers,
+            "nms_procs": cfg.nms_procs,
+            "nms_pool_size": nms_workers,
+            "nms_mode": nms_mode,
+            "cpus_available": avail,
+            "loadavg_start": [round(x, 2) for x in load_start],
             "prob_thresh": prob_thresh,
             "nms_thresh": nms_thresh,
             "dup_dist": cfg.dup_dist,
@@ -263,8 +414,21 @@ def run_segment(cfg: SegmentConfig) -> dict:
             "model_load": round(t_model, 2),
             "image_load": round(t_load, 2),
             "loop_total": round(t_loop_total, 2),
+            "tile_read": round(t_read, 2),
             "inference": round(t_infer, 2),
+            "candidates": round(t_cand, 2),
             "nms_wait": round(t_post, 2),
+            "nms_compute": round(nms_stats.get("post_total", 0.0), 2),
+            "nms_polygon_coords": round(nms_stats.get("polygon_coords", 0.0), 2),
+            "nms_total": round(nms_total, 2),
+            "nms_setup": round(nms_setup, 2),
+            "nms_stage1": round(nms_stage1, 2),
+            "nms_stage2": round(nms_stage2, 2),
+            "nms_poly_build": round(nms_poly_build, 2),
+            "nms_intersection": round(nms_inter, 2),
+            "nms_grid": round(nms_grid, 2),
+            "nms_stage2_other": round(max(0.0, nms_stage2 - nms_poly_build - nms_inter - nms_grid), 2),
+            "nms_other": round(max(0.0, nms_total - nms_setup - nms_stage1 - nms_stage2), 2),
             "rasterize": round(t_raster, 2),
             "geojson_write": round(t_geo, 2),
             "mask_write": round(t_mask, 2),
